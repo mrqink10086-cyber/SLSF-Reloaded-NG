@@ -1,6 +1,6 @@
 ﻿param(
     [string]$StagingDir = "build/staging/SLSFReloadedNG",
-    [string]$ArchiveName = "SLSF声望重制NG-0.1.5-中文测试版-MO2.zip",
+    [string]$ArchiveName = "SLSF-Reloaded-NG-0.1.6-zhCN-test.zip",
     [string[]]$DependencySource = @("../sexlab P+/Source/Scripts"),
     [string]$VrikSource,
     [switch]$AllowVrikStub,
@@ -87,7 +87,7 @@ $files = @(Get-ChildItem -LiteralPath $resolvedStage -Recurse -File | Sort-Objec
     [ordered]@{ path = $_.FullName.Substring($resolvedStage.Length + 1).Replace('\', '/'); bytes = $_.Length; sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
 })
 $manifest = [ordered]@{
-    package = "SLSFReloadedNG"; version = "0.1.5"; runtime = "1.6.1170"; skse = "2.2.6";
+    package = "SLSFReloadedNG"; version = "0.1.6"; runtime = "1.6.1170"; skse = "2.2.6";
     sourceCommit = $sourceCommit; sourceDirty = [bool]($ignoredNative + @(& git status --porcelain)); commonLibCommit = $commonLibCommit;
     nativeInputs = $nativeInputs;
     build = "xmake mode.releasedbg windows x64 MSVC C++23"; layout = "MO2-Data-root";

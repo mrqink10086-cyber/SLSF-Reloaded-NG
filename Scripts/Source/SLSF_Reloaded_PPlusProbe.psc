@@ -38,6 +38,33 @@ String Function ObserveStart(Int threadId, Bool ending) Global
     Return SLSF_Reloaded_ProbeNative.SceneStamp(startedAt)
 EndFunction
 
+Int Function CheckScene(Int threadId, String expectedStart) Global
+    If threadId < 0 || expectedStart == "" || Game.GetModByName("SexLab.esm") == 255
+        Return -1
+    EndIf
+    SexLabFramework api = SexLabUtil.GetAPI()
+    If !api
+        Return -1
+    EndIf
+    SexLabThread thread = api.GetThread(threadId)
+    sslThreadModel model = thread as sslThreadModel
+    If !model || thread.GetThreadID() != threadId
+        Return -1
+    EndIf
+    Int status = thread.GetStatus()
+    String stamp = SLSF_Reloaded_ProbeNative.SceneStamp(model.GetTime())
+    If status != thread.GetStatus() || stamp == "" || stamp != SLSF_Reloaded_ProbeNative.SceneStamp(model.GetTime())
+        Return -1
+    EndIf
+    If status == 1 || status == 4 || (status == 3 && stamp != expectedStart)
+        Return 0
+    EndIf
+    If status == 3 && thread.HasActor(Game.GetPlayer()) && api.GetThreadByActor(Game.GetPlayer()) == thread
+        Return 1
+    EndIf
+    Return -1
+EndFunction
+
 String Function CollectScene(Int threadId, String session, String indexGeneration, String sceneGeneration, String expectedStart) Global
     String prefix = "SLSFPP1\nversion\t1\nepoch\t" + session + "\t" + indexGeneration + "\t" + sceneGeneration + "\nactive\tfalse\nstage\t0\t0\n"
     If Game.GetModByName("SexLab.esm") == 255

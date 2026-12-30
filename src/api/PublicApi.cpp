@@ -196,10 +196,18 @@ CommandResult PublicApi::ClearFameRegion(RegionId region, FameCategory category)
     command.category = category;
     return executor_.Execute(command);
 }
-CommandResult PublicApi::ClearAllFameRegion(RegionId region) {
+CommandResult PublicApi::ClearAllFameRegion(RegionId) {
+    return ClearAllFame();
+}
+CommandResult PublicApi::ClearAllFame() {
     ExplicitCommand command;
     command.kind = ExplicitCommandKind::ClearAll;
-    command.target = region;
+    return executor_.Execute(command);
+}
+CommandResult PublicApi::WipeFame(FameCategory category) {
+    ExplicitCommand command;
+    command.kind = ExplicitCommandKind::Wipe;
+    command.category = category;
     return executor_.Execute(command);
 }
 bool PublicApi::Resolve(const std::string& locationName, const std::string& categoryName,

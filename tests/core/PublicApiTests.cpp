@@ -292,6 +292,21 @@ TEST_CASE("menu readout follows committed regional fame independently of multipl
     CHECK_FALSE(slsf::ui::ReadFameMenu(fx.api, "Whiterun").values);
 }
 
+TEST_CASE("global wipe isolates categories across built-in and custom regions", "[public-api]") {
+    auto gate = std::make_shared<slsf::runtime::SessionGate>();
+    ApiFixture fx(gate);
+    REQUIRE(fx.api.RegisterCustomLocation("Favorite House", Key(3)));
+    REQUIRE(fx.api.SetFameValueRegion(RegionId{0}, FameCategory::Whore, 38).status == slsf::Status::Ready);
+    REQUIRE(fx.api.SetFameValue("Favorite House", "Whore", 19).status == slsf::Status::Ready);
+    REQUIRE(fx.api.SetFameValueRegion(RegionId{0}, FameCategory::Anal, 7).status == slsf::Status::Ready);
+    REQUIRE(fx.api.WipeFame(FameCategory::Whore).status == slsf::Status::Ready);
+    CHECK(fx.api.GetFameValueRegion(RegionId{0}, FameCategory::Whore) == 0);
+    CHECK(fx.api.GetFameValue("Favorite House", "Whore") == 0);
+    CHECK(fx.api.GetFameValueRegion(RegionId{0}, FameCategory::Anal) == 7);
+    REQUIRE(fx.api.ClearAllFame().status == slsf::Status::Ready);
+    CHECK(fx.api.GetFameValueRegion(RegionId{0}, FameCategory::Anal) == 0);
+}
+
 TEST_CASE("menu readout rounds public values and hides suspended sessions", "[menu-fame]") {
     auto gate = std::make_shared<slsf::runtime::SessionGate>();
     ApiFixture fx(gate);

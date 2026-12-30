@@ -324,8 +324,10 @@ TEST_CASE("automatic spread batches notify but manual spread does not", "[fame-n
     dispatcher.Detach();
     REQUIRE(dispatcher.Attach(Epoch{5, 0, 0}, bindings, std::move(state)));
     REQUIRE(dispatcher.AdvanceTime(slsf::GameTime::FromDays(0.25)));
-    CHECK(dispatcher.TakeFameNotices() == std::vector{Notice::Spread});
-    REQUIRE(dispatcher.AdvanceTime(slsf::GameTime::FromDays(0.25)));
+    CHECK(dispatcher.TakeFameNotices().empty());
+    REQUIRE(dispatcher.AdvanceTime(slsf::GameTime::FromDays(0.5)));
+    CHECK(dispatcher.TakeFameNotices() == std::vector{Notice::Decay, Notice::Spread});
+    REQUIRE(dispatcher.AdvanceTime(slsf::GameTime::FromDays(0.5)));
     CHECK(dispatcher.TakeFameNotices().empty());
 }
 

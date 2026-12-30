@@ -622,6 +622,34 @@ TEST_CASE("P+ reused slot discards the old capture and ignores identified old ho
     REQUIRE(port.Count() == 2);
 }
 
+TEST_CASE("P+ liveness only ends the verified scene", "[pplus-timing]") {
+    TestPort port;
+    EpochBox box;
+    PapyrusCalls calls(port, Probe(box), {});
+    slsf::integrations::SexLabPPlus adapter(calls);
+    REQUIRE(adapter.OnSceneNotification("HookAnimationStart", "12", box.current, 0, {}, 100));
+    int ends = 0;
+    adapter.CheckActiveScene([&](auto thread, auto stamp) {
+        ++ends;
+        adapter.OnSceneNotification("HookAnimationEnd", std::to_string(thread), box.current, 5000, {}, stamp);
+    });
+    REQUIRE(port.At(1)->function == "CheckScene");
+    VmValue answer;
+    answer.type = VmValueType::Int;
+    answer.intValue = 0;
+    bool shouldEnd = true;
+    SECTION("missing End") {}
+    SECTION("unknown") { answer.intValue = -1; shouldEnd = false; }
+    SECTION("active") { answer.intValue = 1; shouldEnd = false; }
+    SECTION("reused thread") {
+        REQUIRE(adapter.OnSceneNotification("HookAnimationStart", "12", box.current, 4000, {}, 200));
+        shouldEnd = false;
+    }
+    port.Complete(RequestId{2}, Status::Ready, {answer});
+    REQUIRE(ends == (shouldEnd ? 1 : 0));
+    REQUIRE(adapter.Active() == !shouldEnd);
+}
+
 TEST_CASE("P+ verified StageStart recovers a missed Start without reviving an ended scene", "[pplus-timing]") {
     TestPort port;
     EpochBox box;
@@ -1154,6 +1182,27 @@ TEST_CASE("external adapter retries on timeout and gates new scoring while missi
     REQUIRE(adapter.Gate() == slsf::integrations::ExternalGate::Missing);
     REQUIRE(slsf::integrations::BlocksNewScoring(adapter.Gate()));
     REQUIRE_FALSE(slsf::integrations::ExternalProviderFact(adapter.Snapshot()).IsKnownTrue());
+}
+
+TEST_CASE("periodic external refresh retains recent facts only until expiry or invalidation") {
+    using namespace slsf::integrations;
+    TestPort port;
+    EpochBox box;
+    PapyrusCalls calls(port, Probe(box), {});
+    ExternalMods adapter(calls, {});
+    adapter.RefreshState(box.current, {kPlayer}, 0);
+    port.Complete(RequestId{1}, Status::Ready, {StringVm(ExternalWire())});
+    REQUIRE(adapter.Gate() == ExternalGate::Ready);
+    adapter.RefreshState(box.current, {kPlayer}, 5000);
+    REQUIRE(adapter.Gate() == ExternalGate::Waiting);
+    REQUIRE(adapter.Snapshot().availability == ExternalAvailability::Available);
+    SECTION("real event invalidates immediately") {
+        adapter.OnStateChanged(box.current);
+    }
+    SECTION("stalled refresh expires") {
+        adapter.Advance(10000);
+    }
+    REQUIRE(adapter.Snapshot().availability != ExternalAvailability::Available);
 }
 
 TEST_CASE("external state changes invalidate a ready snapshot") {

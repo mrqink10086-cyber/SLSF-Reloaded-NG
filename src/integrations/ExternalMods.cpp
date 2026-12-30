@@ -341,6 +341,7 @@ public:
     RequestId RequestState(const Epoch& epoch, const std::vector<StableFormKey>& actors,
                            std::int64_t nowMs, Completion completion = {});
     void OnStateChanged(const Epoch& epoch);
+    void RefreshState(const Epoch& epoch, const std::vector<StableFormKey>& actors, std::int64_t nowMs);
     void OnModEvent(std::string_view eventName, std::int64_t nowMs);
     void Advance(std::int64_t nowMs);
 
@@ -364,6 +365,7 @@ private:
     ExternalModsOptions options_;
     mutable std::mutex mutex_;
     ExternalSceneSnapshot snapshot_;
+    std::int64_t lastReadyMs_{};
     ExternalGate gate_{ExternalGate::Changed};
     Epoch epoch_{};
     std::vector<StableFormKey> requestedActors_;
@@ -569,7 +571,7 @@ void ExternalMods::Impl::BeginRequest(const Epoch& epoch, std::int64_t nowMs) {
     std::vector<StableFormKey> actors;
     {
         std::lock_guard<std::mutex> guard(mutex_);
-        if (shuttingDown_ || !active_ || pendingToken_ != 0) {
+        if (shuttingDown_ || !active_ || epoch != epoch_ || pendingToken_ != 0) {
             return;
         }
         lastNowMs_ = std::max(lastNowMs_, nowMs);
@@ -727,6 +729,7 @@ void ExternalMods::Impl::HandleResult(std::uint64_t token, PapyrusCallResult res
             } else {
                 attempts_ = 0;
                 gate_ = GateForAvailability(snapshot_.availability);
+                if (gate_ == ExternalGate::Ready) lastReadyMs_ = lastNowMs_;
                 completion = std::move(completion_);
             }
             gate = gate_;
@@ -779,6 +782,23 @@ void ExternalMods::Impl::HandleFailure(std::uint64_t token, PapyrusCallKind kind
     }
 }
 
+void ExternalMods::Impl::RefreshState(const Epoch& epoch, const std::vector<StableFormKey>& actors,
+                                      std::int64_t nowMs) {
+    if (!calls_.IsEpochCurrent(epoch)) return;
+    bool refresh = false;
+    {
+        std::lock_guard guard(mutex_);
+        if (shuttingDown_) return;
+        if (active_ && epoch == epoch_ && SameActors(actors, requestedActors_)) {
+            if (pendingToken_ || retryAtMs_ >= 0) return;
+            attempts_ = 0;
+            refresh = true;
+        }
+    }
+    if (refresh) BeginRequest(epoch, nowMs);
+    else RequestState(epoch, actors, nowMs, {});
+}
+
 void ExternalMods::Impl::OnStateChanged(const Epoch& epoch) {
     RequestId id;
     Completion completion;
@@ -790,6 +810,8 @@ void ExternalMods::Impl::OnStateChanged(const Epoch& epoch) {
         }
         dirty_ = true;
         gate_ = ExternalGate::Changed;
+        snapshot_ = {};
+        snapshot_.epoch = epoch;
         pendingToken_ = 0;
         id = pendingId_;
         pendingId_ = {};
@@ -872,6 +894,12 @@ ExternalGate ExternalMods::Impl::Gate() const {
 
 ExternalSceneSnapshot ExternalMods::Impl::Snapshot() const {
     std::lock_guard<std::mutex> guard(mutex_);
+    if (snapshot_.availability == ExternalAvailability::Available &&
+        (gate_ != ExternalGate::Ready && (gate_ != ExternalGate::Waiting || lastNowMs_ - lastReadyMs_ >= 10000))) {
+        ExternalSceneSnapshot unavailable;
+        unavailable.epoch = epoch_;
+        return unavailable;
+    }
     return snapshot_;
 }
 
@@ -922,6 +950,11 @@ ExternalMods::~ExternalMods() { impl_->Shutdown(); }
 RequestId ExternalMods::RequestState(const Epoch& epoch, const std::vector<StableFormKey>& actors, std::int64_t nowMs, Completion completion) {
     const auto state = impl_;
     return state->RequestState(epoch, actors, nowMs, std::move(completion));
+}
+
+void ExternalMods::RefreshState(const Epoch& epoch, const std::vector<StableFormKey>& actors, std::int64_t nowMs) {
+    const auto state = impl_;
+    state->RefreshState(epoch, actors, nowMs);
 }
 
 void ExternalMods::OnStateChanged(const Epoch& epoch) {

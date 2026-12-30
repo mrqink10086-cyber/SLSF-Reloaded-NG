@@ -672,7 +672,7 @@ ImplBody MakeImpl(const PapyrusFunction& spec) {
         return [category](std::vector<ModEventValue>&, ModEventValue&) {
             auto* api = CurrentApi();
             if (!api) return;
-            for (const auto& name : api->RegisteredLocations()) (void)api->ClearFame(name, category);
+            if (const auto resolved = api->ResolveCategory(category)) (void)api->WipeFame(*resolved);
         };
     }
     if (id == "SLSF_Reloaded_FameManager.CalculateFameSpread") {
@@ -696,7 +696,7 @@ ImplBody MakeImpl(const PapyrusFunction& spec) {
         return [](std::vector<ModEventValue>&, ModEventValue&) {
             auto* api = CurrentApi();
             if (!api) return;
-            for (const auto& name : api->RegisteredLocations()) (void)api->ClearAllFame(name);
+            (void)api->ClearAllFame();
         };
     }
     if (id == "SLSF_Reloaded_FameManager.SpreadFame") {

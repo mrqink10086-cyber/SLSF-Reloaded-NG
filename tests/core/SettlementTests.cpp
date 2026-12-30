@@ -451,7 +451,7 @@ TEST_CASE("decay consumes whole periods once and skips protected batches",
         const auto afterDeadline = slsf::Advance(state, At(2.0), now);
         REQUIRE(afterDeadline.has_value());
         REQUIRE(LocalAt(state, RegionId(1), kCat0) == 2.0);
-        REQUIRE(protectedDie.calls == 1);
+        REQUIRE(protectedDie.calls == 2);
     }
 
     SECTION("the batch floor keeps at least one decay point") {
@@ -526,6 +526,32 @@ TEST_CASE("gain reads the published fame and stays visible over a remote arrival
     REQUIRE(*gained == 4);
     REQUIRE(LocalAt(state, RegionId(1), kCat0) == 84.0);
     REQUIRE(PublishedAt(state, RegionId(1), kCat0) == 84.0);
+}
+
+TEST_CASE("spread compares all incoming edges and automatic hops follow game time", "[settlement]") {
+    const auto parameters = TestParameters(0.0, 0.0);
+    SampleQueue die({});
+    auto state = MakeState(4);
+    DiffusionGraph graph;
+    graph.edges = {EdgeDefinition{Key(0), Key(2), 0.5}, EdgeDefinition{Key(1), Key(2), 0.5}, EdgeDefinition{Key(2), Key(3), 0.5}};
+    REQUIRE(ApplySet(state, RegionId(0), kCat0, 40.0).status == Status::Ready);
+    REQUIRE(ApplySet(state, RegionId(1), kCat0, 100.0).status == Status::Ready);
+    auto single = state;
+    auto split = state;
+    auto inputs = AdvanceWith(graph, parameters);
+    inputs.rng = &die;
+    std::vector<RegionId> sources{RegionId(0)};
+    REQUIRE(slsf::ApplySpreadPulse(state, At(0.0), sources, graph, parameters, slsf::Configuration{}, DiffusionBackend::Auto).has_value());
+    CHECK(RemoteAt(state, RegionId(2), kCat0) == 50.0);
+    REQUIRE(slsf::Advance(single, At(1.0), inputs).has_value());
+    REQUIRE(slsf::Advance(split, At(0.5), inputs).has_value());
+    REQUIRE(slsf::Advance(split, At(1.0), inputs).has_value());
+    CHECK(RemoteAt(single, RegionId(3), kCat0) == 25.0);
+    CHECK(RemoteAt(single, RegionId(3), kCat0) == RemoteAt(split, RegionId(3), kCat0));
+    REQUIRE(ApplySet(single, RegionId(0), kCat0, -25.0).status == Status::Ready);
+    CHECK(PublishedAt(single, RegionId(0), kCat0) == -25.0);
+    REQUIRE(slsf::Advance(single, At(1.5), inputs).has_value());
+    CHECK(PublishedAt(single, RegionId(0), kCat0) == -25.0);
 }
 
 TEST_CASE("the spread pulse transmits exactly one hop and is idempotent",
@@ -717,12 +743,12 @@ TEST_CASE("a long jump protects only the deadline ticks", "[settlement][decay]")
 
     DiffusionGraph noEdges;
     const auto parameters = TestParameters(2.0, 0.0);
-    SampleQueue die({3});
+    SampleQueue die(std::vector<int>(20, 3));
     auto inputs = AdvanceWith(noEdges, parameters);
     inputs.rng = &die;
     REQUIRE(slsf::Advance(state, At(10.0), inputs).has_value());
     REQUIRE(LocalAt(state, RegionId(0), kCat0) == 0.0);
-    REQUIRE(die.calls == 1);
+    REQUIRE(die.calls > 1);
 }
 
 TEST_CASE("an equal-candidate pulse still renews protection", "[settlement][pulse]") {
@@ -830,20 +856,20 @@ TEST_CASE("late commands apply after time already consumed", "[settlement][bound
     auto state = MakeState(1);
     DiffusionGraph graph;
     const auto parameters = TestParameters(2, 0);
-    SampleQueue die({1, 1});
+    SampleQueue die({1, 1, 1});
     auto inputs = AdvanceWith(graph, parameters);
     inputs.rng = &die;
     REQUIRE(ApplySet(state, RegionId(0), kCat0, 20).status == Status::Ready);
     REQUIRE(slsf::Advance(state, At(1), inputs));
     REQUIRE(LocalAt(state, RegionId(0), kCat0) == 18);
-    REQUIRE(die.calls == 1);
+    REQUIRE(die.calls == 2);
 
     inputs.scheduledChanges.push_back({At(0.5), {ExplicitCommandKind::Set, RegionId(0), kCat0, 10}});
     REQUIRE(slsf::Advance(state, At(1.5), inputs));
     REQUIRE(LocalAt(state, RegionId(0), kCat0) == 9);
     REQUIRE(state.accounts[0].settledAt == 1.5);
     REQUIRE(state.accounts[0].remoteSettledAt == 1.5);
-    REQUIRE(die.calls == 2);
+    REQUIRE(die.calls == 3);
     REQUIRE(inputs.scheduledChanges.empty());
 }
 

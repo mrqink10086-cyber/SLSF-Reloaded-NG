@@ -940,6 +940,8 @@ TEST_CASE("a missing Fill Her Up installation does not block witnessed fame", "[
     snapshot.mods.front().availability = ExternalAvailability::Available;
     cumDump = evaluate();
     ScriptedRandom unavailableRng({1, 1});
+    CHECK(FameGainRoller(unavailableRng).Run(facts).selection.selected == std::vector{FameCategory::Anal});
+    facts.eligible[static_cast<std::size_t>(FameCategory::Anal)] = B(false);
     CHECK(FameGainRoller(unavailableRng).Run(facts).status == Status::NotReady);
     CHECK(evaluate(5).IsKnownTrue());
     CHECK(evaluate(4.9).IsKnownFalse());
@@ -1012,7 +1014,7 @@ TEST_CASE("fame gain roll always pays the betray draw and preserves canonical or
         REQUIRE(singleRng.calls == 1);
     }
 
-    SECTION("an unknown candidate pauses selection after the betray draw") {
+    SECTION("an unknown candidate leaves verified candidates eligible") {
         FameGainRollFacts facts;
         facts.validLocation = B(true);
         facts.anonymous = B(false);
@@ -1022,7 +1024,8 @@ TEST_CASE("fame gain roll always pays the betray draw and preserves canonical or
         ScriptedRandom rng({1});
         FameGainRoller roller(rng);
         const auto result = roller.Run(facts);
-        REQUIRE(result.status == Status::NotReady);
+        REQUIRE(result.status == Status::Ready);
+        REQUIRE(result.selection.selected == std::vector{FameCategory::Anal});
         REQUIRE(result.candidates.size() == 1);
         REQUIRE(result.candidates[0] == FameCategory::Anal);
         REQUIRE(rng.calls == 1);

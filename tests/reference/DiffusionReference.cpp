@@ -143,6 +143,7 @@ void ReferenceRelax(Row& remote, const Row& incoming, double elapsedDays,
     const double retreat = std::max(0.0, relaxationPerDay * elapsedDays);
     for (std::size_t slot = 0; slot < kSlots; ++slot) {
         const double goal = std::min(cap, incoming[slot]);
+        if (remote[slot] < 0 && goal <= 0) continue;
         if (goal >= remote[slot]) {
             remote[slot] = goal;
             continue;
@@ -180,7 +181,7 @@ void AdvanceSegment(std::vector<Row>& local,
             remoteSettledAt[index] = nowDays;
         }
 
-        relaxElapsed[index] = nowDays - remoteSettledAt[index];
+        relaxElapsed[index] = (std::floor(nowDays / 0.5) - std::floor(remoteSettledAt[index] / 0.5)) / 2;
         remoteSettledAt[index] = nowDays;
         const double elapsed = nowDays - settledAt[index];
         if (relaxElapsed[index] > 0.0) {
@@ -233,14 +234,7 @@ void AdvanceSegment(std::vector<Row>& local,
     std::vector<Row> incoming;
     ReferenceIncoming(incoming, local, remote, graph, params.spreadThreshold);
     for (std::size_t index = 0; index < count; ++index) {
-        if (relaxElapsed[index] <= 0.0) {
-            for (std::size_t slot = 0; slot < kSlots; ++slot) {
-                if (incoming[index][slot] > remote[index][slot]) {
-                    remote[index][slot] = std::min(
-                        params.maxFame, std::max(0.0, incoming[index][slot]));
-                }
-            }
-        } else {
+        if (relaxElapsed[index] > 0.0) {
             ReferenceRelax(remote[index], incoming[index], relaxElapsed[index],
                            params.relaxationPerDay, params.maxFame);
         }
@@ -298,6 +292,9 @@ AdvanceResult AdvanceReference(std::vector<Row> local,
             throw std::invalid_argument("scheduled change out of range");
         }
         const double boundary = std::max(boundaryFloor, change.at);
+        for (double step = std::floor(boundaryFloor * 2) + 1; step < boundary * 2; ++step)
+            AdvanceSegment(local, remote, settled, remoteClock, currentProtection,
+                           graph, params, step / 2, decayDie, decayMultiplier);
         AdvanceSegment(local, remote, settled, remoteClock, currentProtection,
                        graph, params, boundary, decayDie, decayMultiplier);
         boundaryFloor = boundary;
@@ -320,6 +317,9 @@ AdvanceResult AdvanceReference(std::vector<Row> local,
         settled[account] = boundary;
     }
 
+    for (double step = std::floor(boundaryFloor * 2) + 1; step < nowDays * 2; ++step)
+        AdvanceSegment(local, remote, settled, remoteClock, currentProtection,
+                       graph, params, step / 2, decayDie, decayMultiplier);
     AdvanceSegment(local, remote, settled, remoteClock, currentProtection,
                    graph, params, nowDays, decayDie, decayMultiplier);
 

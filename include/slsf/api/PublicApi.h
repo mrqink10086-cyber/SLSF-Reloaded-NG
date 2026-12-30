@@ -74,6 +74,8 @@ public:
                                                   double value);
     [[nodiscard]] CommandResult ClearFameRegion(RegionId region, FameCategory category);
     [[nodiscard]] CommandResult ClearAllFameRegion(RegionId region);
+    [[nodiscard]] CommandResult ClearAllFame();
+    [[nodiscard]] CommandResult WipeFame(FameCategory category);
     [[nodiscard]] CommandResult SetFameValue(const std::string& locationName,
                                             const std::string& categoryName, int value);
     [[nodiscard]] CommandResult ClearFame(const std::string& locationName,

@@ -618,6 +618,37 @@ private:
     std::optional<PPlusSceneState> endedSnapshot_;
 public:
     std::int32_t ThreadId() const { std::lock_guard guard(mutex_); return threadId_; }
+    void CheckActiveScene(std::function<void(std::int32_t, std::uint32_t)> ended) {
+        Epoch epoch;
+        std::int32_t thread;
+        std::uint32_t stamp;
+        {
+            std::lock_guard guard(mutex_);
+            if (!active_ || shuttingDown_ || !observedStart_ || threadId_ < 0 || !ended) return;
+            epoch = sceneEpoch_;
+            thread = threadId_;
+            stamp = *observedStart_;
+        }
+        VmValue slot;
+        slot.type = VmValueType::Int;
+        slot.intValue = thread;
+        VmValue identity;
+        identity.type = VmValueType::String;
+        identity.stringValue = std::to_string(stamp);
+        calls_.SubmitGlobal(options_.script, "CheckScene", {slot, identity},
+            [weak = weak_from_this(), epoch, thread, stamp, ended = std::move(ended)](PapyrusCallResult result) {
+                if (result.kind != PapyrusCallKind::Ready || result.values.size() != 1 ||
+                    result.values.front().type != VmValueType::Int || result.values.front().intValue != 0) return;
+                const auto self = weak.lock();
+                if (!self) return;
+                {
+                    std::lock_guard guard(self->mutex_);
+                    if (!self->active_ || self->sceneEpoch_ != epoch || self->threadId_ != thread ||
+                        self->observedStart_ != stamp) return;
+                }
+                ended(thread, stamp);
+            }, epoch);
+    }
 };
 
 SexLabPPlus::Impl::Impl(PapyrusCalls& calls, PPlusOptions options)
@@ -1290,6 +1321,11 @@ SexLabPPlus::SexLabPPlus(PapyrusCalls& calls, PPlusOptions options)
     : impl_(std::make_shared<Impl>(calls, std::move(options))) {}
 
 SexLabPPlus::~SexLabPPlus() { impl_->Shutdown(); }
+
+void SexLabPPlus::CheckActiveScene(std::function<void(std::int32_t, std::uint32_t)> ended) {
+    const auto state = impl_;
+    state->CheckActiveScene(std::move(ended));
+}
 
 std::int32_t SexLabPPlus::ThreadId() const { const auto state = impl_; return state->ThreadId(); }
 

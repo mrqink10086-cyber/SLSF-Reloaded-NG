@@ -93,6 +93,7 @@ public:
     RequestId RequestState(const Epoch& epoch, const std::vector<StableFormKey>& actors,
                            std::int64_t nowMs, Completion completion = {});
     void OnStateChanged(const Epoch& epoch);
+    void RefreshState(const Epoch& epoch, const std::vector<StableFormKey>& actors, std::int64_t nowMs);
     void OnModEvent(std::string_view eventName, std::int64_t nowMs);
     void Advance(std::int64_t nowMs);
 

@@ -123,7 +123,7 @@ double DecayAccount(AccountState& account, double nowDays, double decayPerDay,
     if (account.remoteSettledAt > nowDays) {
         account.remoteSettledAt = nowDays;
     }
-    const double relaxElapsed = nowDays - account.remoteSettledAt;
+    const double relaxElapsed = (std::floor(nowDays * 2.0) - std::floor(account.remoteSettledAt * 2.0)) * 0.5;
     account.remoteSettledAt = nowDays;
     const double elapsed = nowDays - account.settledAt;
     if (relaxElapsed > 0.0) {
@@ -287,18 +287,15 @@ bool SettleSegment(State& work, double now, const Parameters& parameters,
     bool numericChanged = false;
     for (std::size_t index = 0; index < count; ++index) {
         auto& remote = workspace.remote[index];
-        if (workspace.elapsed[index] <= 0.0) {
-            for (std::size_t slot = 0; slot < kCategorySlotCount; ++slot) {
-                if (workspace.incoming[index][slot] > remote[slot]) {
-                    remote[slot] = std::min(parameters.maxFame,
-                                           std::max(0.0, workspace.incoming[index][slot]));
-                }
-            }
-        } else {
+        if (workspace.elapsed[index] > 0.0) {
             RelaxRemoteRows(NumericRowSpan{&remote, 1},
                             ConstNumericRowSpan{&workspace.incoming[index], 1},
                             workspace.elapsed[index], parameters.relaxationPerDay,
                             backend, parameters.maxFame);
+            for (std::size_t slot = 0; slot < kCategorySlotCount; ++slot) {
+                const auto previous = work.accounts[index].remote[slot];
+                if (previous < 0 && workspace.incoming[index][slot] <= 0) remote[slot] = previous;
+            }
         }
         auto& account = work.accounts[index];
         if (remote != account.remote) {
@@ -562,12 +559,14 @@ Result<SpreadPulseResult> ApplySpreadPulse(State& state, GameTime now,
         }
     }
 
-    workspace.local.assign(accountCount, NumericRow{});
-    workspace.remote.assign(accountCount, NumericRow{});
+    workspace.local.resize(accountCount);
+    workspace.remote.resize(accountCount);
     workspace.incoming.resize(accountCount);
-    for (const RegionId source : sources) {
-        workspace.local[source.value] = state.accounts[source.value].local;
-        workspace.remote[source.value] = state.accounts[source.value].remote;
+    workspace.changed.assign(accountCount, 0);
+    for (const RegionId source : sources) workspace.changed[source.value] = 1;
+    for (std::size_t i = 0; i < accountCount; ++i) {
+        workspace.local[i] = state.accounts[i].local;
+        workspace.remote[i] = state.accounts[i].remote;
     }
     auto& incoming = workspace.incoming;
     ComputeIncomingRows(incoming, workspace.local, workspace.remote, *prepared.graph,
@@ -576,12 +575,20 @@ Result<SpreadPulseResult> ApplySpreadPulse(State& state, GameTime now,
     const double protectionDays = prepared.rules.decayProtectionDays;
     const double protectionUntil =
         protectionDays > 0.0 ? now.days + protectionDays : 0.0;
-    workspace.changed.assign(accountCount, 0);
-    auto& changed = workspace.changed;
+    std::vector<bool> changed(accountCount);
     std::size_t appliedTargets = 0;
     bool anyChanged = false;
     bool increasedFame = false;
     for (std::size_t index = 0; index < state.accounts.size(); ++index) {
+        const auto& graph = *prepared.graph;
+        bool targeted = false;
+        for (auto edge = graph.inEdgeOffsets[index]; edge < graph.inEdgeOffsets[index + 1]; ++edge) {
+            if (workspace.changed[graph.operands[edge].source]) {
+                targeted = true;
+                break;
+            }
+        }
+        if (!targeted) continue;
         auto& account = state.accounts[index];
         auto& remoteRow = account.remote;
         bool received = false;
@@ -730,12 +737,25 @@ Result<AdvanceResult> Advance(State& state, GameTime now, AdvanceInputs& inputs)
     bool numericChanged = false;
     bool decayedFame = false;
     bool spreadFame = false;
+    const auto settleThrough = [&](double end) {
+        const auto settle = [&](double at) {
+            numericChanged = SettleSegment(work, at, parameters, *prepared,
+                *inputs.rng, inputs.backend, workspace, decayedFame, spreadFame) || numericChanged;
+        };
+        double tick = std::floor(boundaryFloor * 2.0) * 0.5 + 0.5;
+        constexpr unsigned kMaxCatchUpTicks = 4096;
+        for (unsigned i = 0; !work.accounts.empty() && tick > boundaryFloor &&
+             tick < end && i < kMaxCatchUpTicks; ++i) {
+            settle(tick);
+            tick += 0.5;
+        }
+        settle(end);
+        boundaryFloor = end;
+    };
     for (std::size_t index = 0; index < dueCount; ++index) {
         const auto& change = ordered[index];
         const double boundary = std::max(boundaryFloor, change.at.days);
-        numericChanged = SettleSegment(work, boundary, parameters, *prepared,
-            *inputs.rng, inputs.backend, workspace, decayedFame, spreadFame) || numericChanged;
-        boundaryFloor = boundary;
+        settleThrough(boundary);
         context.clock = GameTime{boundary};
         const auto result = ApplyExplicit(work, change.command, context);
         if (result.status != Status::Ready) {
@@ -748,8 +768,7 @@ Result<AdvanceResult> Advance(State& state, GameTime now, AdvanceInputs& inputs)
             work.accounts[change.command.target.value].settledAt = boundary;
         }
     }
-    numericChanged = SettleSegment(work, now.days, parameters, *prepared,
-        *inputs.rng, inputs.backend, workspace, decayedFame, spreadFame) || numericChanged;
+    settleThrough(now.days);
     state.accounts.swap(work.accounts);
     if (touchesUnresolved) {
         state.unresolvedAccounts.swap(work.unresolvedAccounts);

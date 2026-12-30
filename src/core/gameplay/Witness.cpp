@@ -367,8 +367,9 @@ FameGainRollResult FameGainRoller::Run(const FameGainRollFacts& facts) {
         if (eligible == Tri::False) {
             continue;
         }
-        betrayModifier = UpdateBetrayModifier(facts, i, eligible, betrayModifier);
-        const Tri gate = BetrayGate(facts, i, result.betrayRoll, betrayModifier);
+        const auto modifier = UpdateBetrayModifier(facts, i, eligible, betrayModifier);
+        if (eligible == Tri::True && modifier) betrayModifier = modifier;
+        const Tri gate = BetrayGate(facts, i, result.betrayRoll, modifier);
         if (gate == Tri::False) {
             continue;
         }
@@ -384,7 +385,7 @@ FameGainRollResult FameGainRoller::Run(const FameGainRollFacts& facts) {
 
     result.candidates = std::move(candidates);
     result.candidateMask = candidateMask;
-    if (unknownCandidate) {
+    if (unknownCandidate && result.candidates.empty()) {
         result.status = Status::NotReady;
         result.selection.status = Status::NotReady;
         return result;

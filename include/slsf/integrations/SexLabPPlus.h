@@ -146,6 +146,7 @@ public:
     RequestId RequestScene(const Epoch& epoch, std::int64_t nowMs,
                            Completion completion = {});
     [[nodiscard]] std::int32_t ThreadId() const;
+    void CheckActiveScene(std::function<void(std::int32_t, std::uint32_t)> ended);
     RequestId OnSceneNotification(std::string_view event, std::string_view threadId,
                                   const Epoch& epoch, std::int64_t nowMs,
                                   Completion completion = {},

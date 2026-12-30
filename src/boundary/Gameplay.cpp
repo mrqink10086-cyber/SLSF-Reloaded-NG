@@ -177,8 +177,8 @@ struct Gameplay::Impl : std::enable_shared_from_this<Gameplay::Impl> {
             const bool displayed = flags && flags->IsArray() && flags->GetArray() && flags->GetArray()->size() > i && (*flags->GetArray())[i].GetBool();
             if (Installed(plugins[i]) || api.GetAggregatedFlag(enableNames[i]) || api.GetAggregatedFlag(names[i]) || displayed) { missingCleared[i] = false; continue; }
             if (missingCleared[i]) continue;
-            for (const auto& location : api.RegisteredLocations()) (void)api.ClearFame(location, names[i]);
-            missingCleared[i] = true;
+            const auto category = api.ResolveCategory(names[i]);
+            if (category) missingCleared[i] = api.WipeFame(*category).status == Status::Ready;
         }
     }
 
@@ -1022,8 +1022,13 @@ void Gameplay::Tick() {
     const auto real = dispatcher.Clocks().Active().value;
     if (real >= x.nextScan) {
         x.nextScan = real + 5;
-        if (x.external.Gate() != integrations::ExternalGate::Waiting) x.external.OnStateChanged(epoch);
-        x.external.RequestState(epoch, {Key(player)}, Milliseconds());
+        x.external.RefreshState(epoch, {Key(player)}, Milliseconds());
+        x.scene.CheckActiveScene([weak = x.weak_from_this()](std::int32_t thread, std::uint32_t stamp) {
+            if (const auto owner = weak.lock()) {
+                logs::info("P+: recovered missing end for thread={}", thread);
+                owner->SceneEvent("HookAnimationEnd", std::to_string(thread), stamp);
+            }
+        });
         x.RequestCum();
         Value unused; Invoke("FullUpdate", {}, unused);
         compat::VmNatives::PublishOutputs();
