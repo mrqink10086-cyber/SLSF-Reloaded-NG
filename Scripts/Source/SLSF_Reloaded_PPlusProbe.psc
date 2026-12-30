@@ -14,10 +14,6 @@ String Function ObserveStart(Int threadId, Bool ending) Global
     If threadId < 0 || Game.GetModByName("SexLab.esm") == 255
         Return ""
     EndIf
-    Int[] version = SexLabUtil.GetVersionPack()
-    If version.Length < 2 || version[0] != 2 || version[1] < 18
-        Return ""
-    EndIf
     SexLabFramework api = SexLabUtil.GetAPI()
     If !api
         Return ""
@@ -46,13 +42,6 @@ String Function CollectScene(Int threadId, String session, String indexGeneratio
     String prefix = "SLSFPP1\nversion\t1\nepoch\t" + session + "\t" + indexGeneration + "\t" + sceneGeneration + "\nactive\tfalse\nstage\t0\t0\n"
     If Game.GetModByName("SexLab.esm") == 255
         Return prefix + "availability\tMissing\n"
-    EndIf
-    Int[] version = SexLabUtil.GetVersionPack()
-    If version.Length < 2
-        Return prefix + "availability\tIncompatible\n"
-    EndIf
-    If version[0] != 2 || version[1] < 18
-        Return prefix + "availability\tIncompatible\n"
     EndIf
     SexLabFramework api = SexLabUtil.GetAPI()
     If !api || threadId < 0 || expectedStart == ""

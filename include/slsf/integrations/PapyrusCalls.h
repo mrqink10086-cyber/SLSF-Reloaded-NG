@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -42,10 +43,12 @@ public:
 
     RequestId Submit(VmTargetKind target, const StableFormKey& instance,
                      std::string script, std::string function,
-                     std::vector<VmValue> arguments, Outcome onDone);
+                     std::vector<VmValue> arguments, Outcome onDone,
+                     std::optional<Epoch> expectedEpoch = {});
 
     RequestId SubmitGlobal(std::string script, std::string function,
-                           std::vector<VmValue> arguments, Outcome onDone);
+                           std::vector<VmValue> arguments, Outcome onDone,
+                           std::optional<Epoch> expectedEpoch = {});
 
     bool Cancel(RequestId id);
 
@@ -74,6 +77,7 @@ private:
     std::vector<std::shared_ptr<Call>> calls_;
     std::int64_t nowMs_{0};
     bool lastInstanceTarget_{false};
+    bool closing_{false};
 };
 
 }

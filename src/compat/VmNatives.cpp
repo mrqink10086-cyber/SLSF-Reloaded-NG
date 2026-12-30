@@ -996,15 +996,24 @@ bool VmNatives::RegisterPapyrusNatives(RE::BSScript::Internal::VirtualMachine* v
             if (ReplyCurrent(epoch)) if (auto* api = CurrentApi()) { ModEventValue result; api->CallGameplay(source, {}, result); }
         });
     }), "Refresh");
+    checked(bindHelper("SceneListenerReady", "SLSFR_GameplayNative", +[](RE::StaticFunctionTag*) {
+        logs::info("P+: player alias finished registering scene hooks");
+    }), "SceneListenerReady");
     checked(bindHelper("SceneEvent", "SLSFR_GameplayNative", +[](RE::StaticFunctionTag*, std::string topic, std::int32_t thread, std::string observedStart) {
+        if (observedStart.empty()) {
+            logs::warn("P+: {} thread={} reached listener but scene identity was unavailable", topic, thread);
+            return;
+        }
         const auto epoch = ReplyEpoch();
         if (auto* tasks = SKSE::GetTaskInterface()) tasks->AddTask([epoch, topic = std::move(topic), thread, observedStart = std::move(observedStart)] {
-            if (ReplyCurrent(epoch)) if (auto* api = CurrentApi()) {
+            if (auto* api = ReplyCurrent(epoch) ? CurrentApi() : nullptr) {
                 ModEventValue t; t.type = ModEventType::String; t.stringValue = topic;
                 ModEventValue id; id.type = ModEventType::Int; id.intValue = thread;
                 ModEventValue stamp; stamp.type = ModEventType::String; stamp.stringValue = observedStart;
-                ModEventValue result; api->CallGameplay("SceneEvent", {t, id, stamp}, result);
-            }
+                ModEventValue result;
+                if (!api->CallGameplay("SceneEvent", {t, id, stamp}, result))
+                    logs::warn("P+: {} thread={} rejected by gameplay", topic, thread);
+            } else logs::warn("P+: {} thread={} arrived outside an active session", topic, thread);
         });
     }), "SceneEvent");
     checked(bindHelper("ObserveNpc", "SLSFR_GameplayNative", +[](RE::StaticFunctionTag*, RE::Actor* actor) {

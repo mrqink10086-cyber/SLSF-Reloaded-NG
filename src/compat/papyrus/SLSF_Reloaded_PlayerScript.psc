@@ -20,11 +20,16 @@ slsf_reloaded_visibilitymanager Property VisibilityManager Auto
 Bool Property WaitingOnVisibilityManager = False Auto hidden
 
 Function Startup()
+    RegisterSceneHooks()
+EndFunction
+
+Function RegisterSceneHooks()
     RegisterForModEvent("HookAnimationStart", "OnAnimationStart")
     RegisterForModEvent("HookLeadInEnd", "OnLeadInEnd")
     RegisterForModEvent("HookAnimationEnd", "OnAnimationEnd")
     RegisterForModEvent("HookStageStart", "OnStageStart")
     RegisterForModEvent("HookStageChange", "OnStageChange")
+    SLSFR_GameplayNative.SceneListenerReady()
 EndFunction
 
 Event OnInit()
@@ -52,7 +57,7 @@ Function ForwardSceneEvent(String eventName, Int ThreadID, Bool HasPlayer, Bool 
         Return
     EndIf
     String observed = SLSF_Reloaded_PPlusProbe.ObserveStart(ThreadID, Ending)
-    If observed != ""
+    If observed != "" || eventName == "HookAnimationStart" || Ending
         SLSFR_GameplayNative.SceneEvent(eventName, ThreadID, observed)
     EndIf
 EndFunction

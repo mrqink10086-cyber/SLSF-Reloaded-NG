@@ -12,7 +12,6 @@ struct PapyrusCalls::Call {
     mutable std::mutex mutex;
     std::atomic<bool> delivered{false};
     RequestId id{};
-    bool hasId{false};
     std::int64_t deadlineMs{0};
     bool hasDeadline{false};
     PapyrusCallKind terminal{PapyrusCallKind::Failed};
@@ -59,19 +58,20 @@ PapyrusCalls::~PapyrusCalls() {
     std::vector<std::shared_ptr<Call>> pending;
     {
         std::lock_guard<std::mutex> guard(mutex_);
-        pending.reserve(calls_.size());
-        for (const auto& call : calls_) {
-            if (call && !call->delivered.load()) {
-                pending.push_back(call);
-            }
-        }
-        calls_.clear();
+        closing_ = true;
+        pending.swap(calls_);
     }
     for (const auto& call : pending) {
-        PapyrusCalls::DeliverCall(call, PapyrusCallKind::Cancelled, Status::NotReady, {},
-                                  "call destroyed with the owning PapyrusCalls instance");
+        if (!DeliverCall(call, PapyrusCallKind::Cancelled, Status::NotReady, {},
+                         "call destroyed with the owning PapyrusCalls instance")) continue;
+        RequestId id;
+        {
+            std::lock_guard guard(call->mutex);
+            id = call->id;
+        }
+        if (!id) continue;
         try {
-            transport_.RequestCancellation(call->id);
+            transport_.RequestCancellation(id);
         } catch (...) {
         }
     }
@@ -84,53 +84,44 @@ PapyrusCalls::PapyrusCalls(IVmPort& transport, EpochProbe currentEpoch,
 
 RequestId PapyrusCalls::Submit(VmTargetKind target, const StableFormKey& instance,
                                std::string script, std::string function,
-                               std::vector<VmValue> arguments, Outcome onDone) {
+                               std::vector<VmValue> arguments, Outcome onDone,
+                               std::optional<Epoch> expectedEpoch) {
+    auto& transport = transport_;
+    auto probe = epoch_;
     bool saturated = false;
     const std::shared_ptr<Call> call = std::make_shared<Call>();
     call->onDone = std::move(onDone);
     {
         std::lock_guard<std::mutex> guard(mutex_);
         VacuumDelivered();
-        if (options_.maxInFlight > 0) {
-            std::size_t pending = 0;
-            for (const auto& entry : calls_) {
-                if (entry && !entry->delivered.load()) {
-                    ++pending;
-                }
+        saturated = closing_ || (options_.maxInFlight > 0 && calls_.size() >= options_.maxInFlight);
+        if (!saturated) {
+            calls_.push_back(call);
+            lastInstanceTarget_ = target == VmTargetKind::Instance;
+            if (options_.timeoutMs > 0) {
+                call->hasDeadline = true;
+                call->deadlineMs = nowMs_ + options_.timeoutMs;
             }
-            if (pending >= options_.maxInFlight) {
-                saturated = true;
-            }
-        }
-        if (!saturated && options_.timeoutMs > 0) {
-            call->hasDeadline = true;
-            call->deadlineMs = nowMs_ + options_.timeoutMs;
         }
     }
     if (saturated) {
-        PapyrusCallResult result;
-        result.kind = PapyrusCallKind::Failed;
-        result.status = Status::Invalid;
-        result.error = "too many in-flight calls";
-        if (call->onDone) {
-            Outcome rejected = std::move(call->onDone);
-            try {
-                rejected(std::move(result));
-            } catch (...) {
-            }
-        }
+        DeliverCall(call, PapyrusCallKind::Failed, Status::Invalid, {}, "too many in-flight calls");
         return RequestId{};
     }
 
     Epoch submittedEpoch{};
     try {
-        if (!epoch_) throw std::runtime_error("epoch probe unavailable");
-        submittedEpoch = epoch_();
+        if (!probe) throw std::runtime_error("epoch probe unavailable");
+        submittedEpoch = probe();
     } catch (...) {
         DeliverCall(call, PapyrusCallKind::Failed, Status::NotReady, {}, "epoch probe failed");
         return {};
     }
 
+    if (expectedEpoch && *expectedEpoch != submittedEpoch) {
+        DeliverCall(call, PapyrusCallKind::Stale, Status::Stale, {}, "request epoch closed before submission");
+        return {};
+    }
     VmRequest request;
     request.epoch = submittedEpoch;
     request.target = target;
@@ -139,24 +130,12 @@ RequestId PapyrusCalls::Submit(VmTargetKind target, const StableFormKey& instanc
     request.function = std::move(function);
     request.arguments = std::move(arguments);
 
-    {
-        std::lock_guard<std::mutex> guard(mutex_);
-        call->hasId = false;
-        calls_.push_back(call);
-        lastInstanceTarget_ = (target == VmTargetKind::Instance);
-    }
-
-    VmCompletion completion = [call, probe = epoch_, submittedEpoch](VmResult result) {
+    VmCompletion completion = [call, probe = std::move(probe), submittedEpoch](VmResult result) {
         PapyrusCallKind kind = PapyrusCallKind::Failed;
         Status base = result.status;
         std::vector<VmValue> values = std::move(result.values);
         std::string error = std::move(result.error);
-        bool terminal = true;
-        {
-            std::lock_guard<std::mutex> guard(call->mutex);
-            terminal = call->delivered.load();
-        }
-        if (terminal) {
+        if (call->delivered.load()) {
             return;
         }
         if (result.status == Status::Stale) {
@@ -186,22 +165,26 @@ RequestId PapyrusCalls::Submit(VmTargetKind target, const StableFormKey& instanc
     };
 
     RequestId id{};
+    if (call->delivered.load()) return {};
     try {
-        id = transport_.Submit(std::move(request), std::move(completion));
+        id = transport.Submit(std::move(request), std::move(completion));
     } catch (...) {
         DeliverCall(call, PapyrusCallKind::Failed, Status::NotReady, {}, "VM submission failed");
+        return {};
     }
-    {
-        std::lock_guard<std::mutex> guard(mutex_);
+    if (!id) {
+        DeliverCall(call, PapyrusCallKind::Failed, Status::NotReady, {}, "VM submission rejected");
+    } else {
+        std::lock_guard guard(call->mutex);
         call->id = id;
-        call->hasId = true;
     }
     return id;
 }
 RequestId PapyrusCalls::SubmitGlobal(std::string script, std::string function,
-                                     std::vector<VmValue> arguments, Outcome onDone) {
+                                     std::vector<VmValue> arguments, Outcome onDone,
+                                     std::optional<Epoch> expectedEpoch) {
     return Submit(VmTargetKind::Global, StableFormKey{}, std::move(script),
-                  std::move(function), std::move(arguments), std::move(onDone));
+                  std::move(function), std::move(arguments), std::move(onDone), expectedEpoch);
 }
 bool PapyrusCalls::IsEpochCurrent(const Epoch& epoch) const noexcept {
     try { return epoch_ && epoch_() == epoch; } catch (...) { return false; }
@@ -215,11 +198,14 @@ Epoch PapyrusCalls::CurrentEpoch() const {
 }
 
 bool PapyrusCalls::Cancel(RequestId id) {
+    if (!id) return false;
+    auto& transport = transport_;
     std::shared_ptr<Call> call;
     {
         std::lock_guard<std::mutex> guard(mutex_);
         for (const auto& entry : calls_) {
-            if (entry && entry->hasId && entry->id == id) {
+            std::lock_guard entryGuard(entry->mutex);
+            if (entry->id == id) {
                 call = entry;
                 break;
             }
@@ -233,7 +219,7 @@ bool PapyrusCalls::Cancel(RequestId id) {
         return false;
     }
     try {
-        transport_.RequestCancellation(id);
+        transport.RequestCancellation(id);
     } catch (...) {
     }
     return true;

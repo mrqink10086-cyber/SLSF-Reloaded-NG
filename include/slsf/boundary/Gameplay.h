@@ -9,6 +9,8 @@ public:
     Gameplay(api::PublicApi& api, const RegionSnapshot& regions,
              std::map<StableFormKey, RegionId> owners);
     ~Gameplay();
+    Gameplay(const Gameplay&) = delete;
+    Gameplay& operator=(const Gameplay&) = delete;
     void Tick();
     void OnCustomLocationRemoved(const StableRegionKey& key);
     std::optional<RegionId> ResolveForm(const StableFormKey& key) const;
@@ -17,6 +19,6 @@ public:
                 compat::ModEventValue& result);
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 }

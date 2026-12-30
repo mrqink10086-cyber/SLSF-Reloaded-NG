@@ -588,7 +588,7 @@ void ExternalMods::Impl::BeginRequest(const Epoch& epoch, std::int64_t nowMs) {
         options_.script, options_.function, std::move(arguments),
         [weak = weak_from_this(), token](PapyrusCallResult result) {
             if (const auto state = weak.lock()) state->HandleResult(token, std::move(result));
-        });
+        }, epoch);
     {
         std::lock_guard<std::mutex> guard(mutex_);
         if (pendingToken_ == token) {

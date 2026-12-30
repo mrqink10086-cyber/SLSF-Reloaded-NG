@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <barrier>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -408,6 +409,94 @@ TEST_CASE("papyrus destructor delivers Cancelled once and ignores late completio
     REQUIRE(delivered == 2);
     REQUIRE(seen.values.empty());
 }
+TEST_CASE("papyrus reserves capacity across concurrent epoch probes") {
+    SharedPort port;
+    std::barrier rendezvous(2);
+    std::atomic<int> probes{};
+    PapyrusCalls calls(port, [&] {
+        if (++probes == 1) {
+            rendezvous.arrive_and_wait();
+            rendezvous.arrive_and_wait();
+        }
+        return Epoch{1, 0, 0};
+    }, {.maxInFlight = 1});
+    RequestId first;
+    std::jthread submitter([&] { first = calls.SubmitGlobal("S", "A", {}, {}); });
+    rendezvous.arrive_and_wait();
+    const auto second = calls.SubmitGlobal("S", "B", {}, {});
+    rendezvous.arrive_and_wait();
+    submitter.join();
+    REQUIRE(first);
+    REQUIRE_FALSE(second);
+    REQUIRE(calls.InFlight() == 1);
+}
+
+TEST_CASE("papyrus rejects a missing transport id without waiting for a timeout") {
+    struct Port final : IVmPort {
+        VmCompletion late;
+        RequestId Submit(VmRequest, VmCompletion done) override {
+            late = std::move(done);
+            return {};
+        }
+    } port;
+    EpochBox box;
+    std::vector<PapyrusCallKind> outcomes;
+    PapyrusCalls calls(port, EpochProbe(box), {});
+    REQUIRE_FALSE(calls.SubmitGlobal("S", "F", {}, [&](auto r) { outcomes.push_back(r.kind); }));
+    REQUIRE(outcomes == std::vector{PapyrusCallKind::Failed});
+    REQUIRE(calls.InFlight() == 0);
+    port.late({box.current, Status::Ready, {}, {}});
+    REQUIRE(outcomes.size() == 1);
+    REQUIRE_FALSE(calls.Cancel({}));
+}
+
+TEST_CASE("papyrus synchronous completion may destroy the owner") {
+    struct Port final : IVmPort {
+        RequestId Submit(VmRequest request, VmCompletion done) override {
+            done({request.epoch, Status::Ready, {}, {}});
+            return RequestId{1};
+        }
+    } port;
+    EpochBox box;
+    auto calls = std::make_unique<PapyrusCalls>(port, EpochProbe(box), PapyrusCallOptions{});
+    const auto id = calls->SubmitGlobal("S", "F", {}, [&](auto) { calls.reset(); });
+    REQUIRE(id == RequestId{1});
+    REQUIRE_FALSE(calls);
+}
+
+TEST_CASE("papyrus cancellation may destroy the owner before transport cancellation") {
+    FakeVmPort port;
+    EpochBox box;
+    auto calls = std::make_unique<PapyrusCalls>(port, EpochProbe(box), PapyrusCallOptions{});
+    int deliveries = 0;
+    const auto id = calls->SubmitGlobal("S", "F", {}, [&](auto) {
+        ++deliveries;
+        calls.reset();
+    });
+    const bool cancelled = calls->Cancel(id);
+    REQUIRE(cancelled);
+    REQUIRE_FALSE(calls);
+    REQUIRE(port.Cancelled() == std::vector{id});
+    port.Complete(id, Status::Ready);
+    REQUIRE(deliveries == 1);
+}
+
+TEST_CASE("papyrus timeout during epoch probe skips transport and frees capacity") {
+    FakeVmPort port;
+    EpochBox box;
+    PapyrusCalls* owner{};
+    PapyrusCalls calls(port, [&] {
+        owner->Advance(10);
+        return box.current;
+    }, {.timeoutMs = 10, .maxInFlight = 1});
+    owner = &calls;
+    std::vector<PapyrusCallKind> outcomes;
+    REQUIRE_FALSE(calls.SubmitGlobal("S", "A", {}, [&](auto r) { outcomes.push_back(r.kind); }));
+    REQUIRE(outcomes == std::vector{PapyrusCallKind::TimedOut});
+    REQUIRE(calls.InFlight() == 0);
+    REQUIRE(calls.SubmitGlobal("S", "B", {}, {}));
+}
+
 TEST_CASE("papyrus concurrent submit/cancel/complete race delivers exactly once") {
     SharedPort port;
     EpochBox box;
@@ -423,6 +512,7 @@ TEST_CASE("papyrus concurrent submit/cancel/complete race delivers exactly once"
         for (int i = 0; i < kPerSubmitter; ++i) {
             const RequestId id = calls.SubmitGlobal(
                 "S", "F", {}, [&outcomes](PapyrusCallResult) { ++outcomes; });
+            if (!id) continue;
             std::lock_guard lock(idsMutex);
             ids.push_back(id);
         }

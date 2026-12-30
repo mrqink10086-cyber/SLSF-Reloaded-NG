@@ -3,6 +3,7 @@
 #include "ExternalWire.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <utility>
 
@@ -647,7 +648,7 @@ RequestId SexLabPPlus::Impl::OnSceneEvent(std::string_view event, const Epoch& e
                                     std::optional<std::int32_t> thread,
                                     std::optional<std::uint32_t> observedStart, bool* accepted,
                                     EndedCaptureConsumer consumeEnded) {
-    const bool start = EndsWith(event, "AnimationStart") || EndsWith(event, "SceneStart");
+    bool start = EndsWith(event, "AnimationStart") || EndsWith(event, "SceneStart");
     const bool end = EndsWith(event, "AnimationEnd") || EndsWith(event, "SceneEnd");
     const bool leadIn = EndsWith(event, "LeadInEnd");
     const bool stage = EndsWith(event, "StageStart") || EndsWith(event, "StageChange");
@@ -659,12 +660,17 @@ RequestId SexLabPPlus::Impl::OnSceneEvent(std::string_view event, const Epoch& e
     std::optional<PPlusSceneState> finished;
     std::uint64_t revision = 0;
     {
-        std::lock_guard guard(mutex_);
+        std::unique_lock guard(mutex_);
         if (shuttingDown_) return {};
+        if (!active_ && event == "HookStageStart" && thread && observedStart &&
+            (sceneEpoch_ != epoch || !observedStart_ || *observedStart > *observedStart_)) {
+            start = true;
+        }
         if (!start && (!active_ || sceneEpoch_ != epoch ||
                        (thread && (*thread != threadId_ || observedStart != observedStart_)))) return {};
-        if (start && observedStart && sceneEpoch_ == epoch && thread &&
-            *thread == threadId_ && observedStart == observedStart_) return {};
+        if (start && observedStart && observedStart_ && sceneEpoch_ == epoch &&
+            (*observedStart < *observedStart_ ||
+             (thread && *thread == threadId_ && observedStart == observedStart_))) return {};
         if (leadIn && leadInEnded_) return {};
         if (accepted) *accepted = true;
         lastNowMs_ = std::max(lastNowMs_, nowMs);
@@ -675,6 +681,12 @@ RequestId SexLabPPlus::Impl::OnSceneEvent(std::string_view event, const Epoch& e
             if (observedStart_ && snapshot_.active && gate_ == ExternalGate::Ready) endedSnapshot_ = snapshot_;
             gate_ = ExternalGate::Closed;
             snapshot_.active = false;
+            if (!pendingToken_ && completion_) {
+                previous = std::move(completion_);
+                previousSnapshot = snapshot_;
+                guard.unlock();
+                previous(previousSnapshot, ExternalGate::Closed);
+            }
             return {};
         }
         superseded = pending_.id;
@@ -800,19 +812,20 @@ RequestId SexLabPPlus::Impl::RequestScene(const Epoch& epoch, std::int64_t nowMs
             readyState = snapshot_;
             readyGate = gate_;
         } else {
-            if (completion && completion_) {
+            if (sameScene && completion && completion_) {
                 replacedCompletion = std::move(completion_);
                 replacedSnapshot = snapshot_;
             }
             if (!sameScene) {
                 ++generation_;
+                threadId_ = -1;
                 observedStart_.reset();
                 endedSnapshot_.reset();
                 leadInEnded_ = false;
                 awaitingMainStage_ = false;
                 transitionFrom_ = {};
                 attempts_ = 0;
-                if (pendingToken_ != 0) {
+                if (pendingToken_ != 0 || completion_) {
                     supersededId = pending_.id;
                     supersededCompletion = std::move(completion_);
                     supersededSnapshot = snapshot_;
@@ -906,7 +919,7 @@ RequestId SexLabPPlus::Impl::BeginRequest(const Epoch& epoch, std::int64_t nowMs
         options_.script, options_.function, std::move(arguments),
         [weak = weak_from_this(), token](PapyrusCallResult result) {
             if (const auto state = weak.lock()) state->HandleResult(token, std::move(result));
-        });
+        }, epoch);
     {
         std::lock_guard<std::mutex> guard(mutex_);
         if (pendingToken_ == token) {
@@ -1285,6 +1298,10 @@ RequestId SexLabPPlus::OnSceneNotification(std::string_view event, std::string_v
                                          Completion completion, std::optional<std::uint32_t> observedStart,
                                          bool* accepted, EndedCaptureConsumer consumeEnded) {
     if (accepted) *accepted = false;
+    if (observedStart) {
+        const auto seconds = std::bit_cast<float>(*observedStart);
+        if (!std::isfinite(seconds) || std::signbit(seconds)) return {};
+    }
     std::int64_t id = -1;
     if (!ParseInt64(threadId, id) || id < 0 || id > 2147483647) return {};
     const auto state = impl_;

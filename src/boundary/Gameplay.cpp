@@ -22,6 +22,8 @@
 #include <sstream>
 #include <cctype>
 #include <RE/P/PackUnpack.h>
+#include <RE/I/IFunctionArguments.h>
+#include <RE/I/IStackCallbackFunctor.h>
 #undef GetObject
 
 namespace slsf::boundary {
@@ -67,6 +69,7 @@ RE::BSTSmartPointer<RE::BSScript::Object> Object(std::string_view script) {
         auto* quest = Form<RE::TESQuest>(fn.quest);
         if (!quest) return {};
         auto* policy = vm->GetObjectHandlePolicy();
+        if (!policy) return {};
         auto handle = policy->GetHandleForObject(RE::FormType::Quest, quest);
         if (fn.aliasIndex >= 0) {
             for (auto* alias : quest->aliases) {
@@ -133,7 +136,7 @@ std::int64_t Milliseconds() {
 }
 }
 
-struct Gameplay::Impl {
+struct Gameplay::Impl : std::enable_shared_from_this<Gameplay::Impl> {
     api::PublicApi& api;
     const RegionSnapshot& regions;
     std::map<StableFormKey, RegionId> owners;
@@ -145,6 +148,7 @@ struct Gameplay::Impl {
     VisibilityRules visibility;
     Random random;
     Epoch epoch{};
+    std::optional<std::uint64_t> listenerSession;
     std::optional<RegionId> current;
     bool stopped{};
     double nextScan{};
@@ -205,42 +209,42 @@ struct Gameplay::Impl {
         VmValue actor; actor.type = VmValueType::Form; actor.formValue = Key(player);
         cumPending = true;
         for (std::size_t i = 0; i < functions.size(); ++i) {
-            auto complete = [this, batch, generation, i](const PapyrusCallResult& result) {
-                    if (result.kind == PapyrusCallKind::Cancelled) return;
-                    if (generation != cumGeneration) return;
+            auto complete = [weak = weak_from_this(), batch, generation, i](const PapyrusCallResult& result) {
+                    const auto self = weak.lock();
+                    if (!self || generation != self->cumGeneration) return;
                     if (result.kind == PapyrusCallKind::Ready && result.values.size() == 1 &&
                         result.values.front().type == VmValueType::Int && result.values.front().intValue >= 0 &&
                         result.values.front().intValue <= (std::numeric_limits<int>::max)())
                         batch->values[i] = static_cast<int>(result.values.front().intValue);
                     else batch->valid = false;
                     if (--batch->remaining == 0) {
-                        cumPending = false;
-                        if (batch->valid) cumCounts = batch->values;
-                        else { cumCounts.reset(); logs::warn("gameplay: cum count interface unavailable; dependent facts remain Unknown"); }
+                        self->cumPending = false;
+                        if (batch->valid) self->cumCounts = batch->values;
+                        else { self->cumCounts.reset(); logs::warn("gameplay: cum count interface unavailable; dependent facts remain Unknown"); }
                     }
                 };
-            if (!slacs) calls.Submit(VmTargetKind::Instance, instance, "SexLabFramework", functions[i], {actor}, std::move(complete));
+            if (!slacs) calls.Submit(VmTargetKind::Instance, instance, "SexLabFramework", functions[i], {actor}, std::move(complete), epoch);
             else {
                 VmValue part; part.type = VmValueType::String; part.stringValue = std::array{"Anal", "Vaginal", "Oral"}[i];
                 VmValue area; area.type = VmValueType::String; area.stringValue = i == 2 ? "Face" : "Body";
                 calls.Submit(VmTargetKind::Instance, instance, "SLACS_main", "GetStorageKey", {actor, part, area},
-                    [this, generation, actor, complete = std::move(complete)](const PapyrusCallResult& result) {
-                        if (result.kind == PapyrusCallKind::Cancelled) return;
-                        if (generation != cumGeneration) return;
+                    [weak = weak_from_this(), generation, actor, complete = std::move(complete)](const PapyrusCallResult& result) {
+                        const auto self = weak.lock();
+                        if (!self || generation != self->cumGeneration) return;
                         if (result.kind != PapyrusCallKind::Ready || result.values.size() != 1 ||
                             result.values.front().type != VmValueType::String || result.values.front().stringValue.empty()) {
                             complete({PapyrusCallKind::Failed, Status::NotReady, {}, "SLACS storage key unavailable"});
                             return;
                         }
-                        calls.SubmitGlobal("StorageUtil", "IntListCount", {actor, result.values.front()}, complete);
-                    });
+                        self->calls.SubmitGlobal("StorageUtil", "IntListCount", {actor, result.values.front()}, complete, self->epoch);
+                    }, epoch);
             }
         }
     }
 
     Impl(api::PublicApi& a, const RegionSnapshot& r, std::map<StableFormKey, RegionId> o)
-        : api(a), regions(r), owners(std::move(o)), vm([this](Epoch e) { return api.IsEpochCurrent(e); }),
-          calls(vm, [this] { return api.CurrentEpoch(); }, {5000, 256}), external(calls), scene(calls) {}
+        : api(a), regions(r), owners(std::move(o)), vm([&a](Epoch e) { return a.IsEpochCurrent(e); }),
+          calls(vm, [&a] { return a.CurrentEpoch(); }, {5000, 256}), external(calls), scene(calls) {}
 
     std::optional<RegionId> Resolve(RE::BGSLocation* location) const {
         const auto custom = api.CustomLocations();
@@ -268,12 +272,23 @@ struct Gameplay::Impl {
         return false;
     }
     void Restore() {
+        const bool newSession = listenerSession != epoch.session;
         anonymity.Clear(); current.reset();
-        const auto* mainQuest = Property(Object("SLSF_Reloaded_Uninstall"), "MainQuest");
+        const auto uninstall = Object("SLSF_Reloaded_Uninstall");
+        const auto* mainQuest = Property(uninstall, "MainQuest");
         const auto* quest = mainQuest ? mainQuest->Unpack<RE::TESQuest*>() : nullptr;
         stopped = quest && quest->IsStopped(); nextScan = nextComment = 0;
+        if (!stopped && newSession) {
+            listenerSession = epoch.session;
+            auto listener = Object("SLSF_Reloaded_PlayerScript");
+            auto* machine = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+            RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback;
+            if (!listener || !machine || !machine->DispatchMethodCall(listener, "RegisterSceneHooks", RE::MakeFunctionArguments(), callback))
+                logs::warn("P+: cannot refresh player alias hooks, check SLSF_Reloaded_PlayerScript.pex and the main quest alias");
+        }
         scene.Reset(); external.Reset(); analyzePending = false; consumedStage.clear(); cumCounts.reset(); cumPending = false; ++cumGeneration; nextGameScan = 0;
         sceneRegion.reset(); sceneEndedAt.reset(); graceSampleRequested = false;
+        calls.Advance(Milliseconds());
         lastSkoomaDay = api.CurrentGameTime().days; missingCleared.fill(false);
         const auto capture = api.Executor().Capture();
         if (capture) RestoreRecognition(anonymity, current, capture->recognition, regions);
@@ -562,15 +577,18 @@ struct Gameplay::Impl {
         auto* location = player ? player->GetCurrentLocation() : nullptr;
         const auto region = Excluded(location) ? std::nullopt : Resolve(location);
         if (!region) return;
-        std::vector<RE::Actor*> actors;
-        if (target) actors.push_back(target);
+        std::vector<RE::NiPointer<RE::Actor>> actors;
+        if (target) actors.emplace_back(target);
         else if (auto* processes = RE::ProcessLists::GetSingleton()) for (const auto& handle : processes->highActorHandles) {
-            auto actor = handle.get(); if (actor && actor.get() != player) actors.push_back(actor.get());
+            auto actor = handle.get();
+            if (actor && actor.get() != player) actors.push_back(std::move(actor));
         }
         std::vector<NpcScanTargetFacts> rows;
+        rows.reserve(actors.size());
         const auto snapshot = scene.Snapshot();
-        const bool active = scene.Active() && api.IsEpochCurrent(snapshot.epoch);
-        for (auto* actor : actors) {
+        const bool active = snapshot.active && api.IsEpochCurrent(snapshot.epoch);
+        for (const auto& owner : actors) {
+            auto* actor = owner.get();
             NpcScanTargetFacts row;
             const bool transient = actor->IsDynamicForm();
             row.actor = transient ? StableFormKey{} : Key(actor);
@@ -596,19 +614,31 @@ struct Gameplay::Impl {
             Roll(api.RegionName(*region), entry->friendOfPlayer, entry->loverOfPlayer, false, multiplier);
         }
     }
+    static void ReportSceneCapture(const integrations::PPlusSceneState&, integrations::ExternalGate gate) {
+        using integrations::ExternalGate;
+        if (gate == ExternalGate::Failed) logs::warn("P+: scene capture exhausted retries, check PPlusProbe.pex and Papyrus errors");
+        if (gate == ExternalGate::Missing) logs::warn("P+: scene capture could not find SexLab.esm");
+        if (gate == ExternalGate::Incompatible) logs::warn("P+: incompatible scene probe protocol");
+    }
     void SceneEvent(std::string_view topic, std::string_view thread, std::uint32_t observedStart) {
         if (stopped) return;
         const auto now = Milliseconds();
         bool accepted = false;
-        scene.OnSceneNotification(topic, thread, epoch, now, {}, observedStart, &accepted,
+        const bool recovering = topic == "HookStageStart" && !scene.Active();
+        scene.OnSceneNotification(topic, thread, epoch, now, ReportSceneCapture, observedStart, &accepted,
             [this](const integrations::PPlusSceneState& finished) { ConsumeEndedScene(&finished); });
-        if (!accepted) return;
+        if (!accepted) {
+            if (topic == "HookAnimationStart") logs::info("P+: ignored duplicate or stale start thread={}", thread);
+            return;
+        }
         if (topic == "HookAnimationEnd") {
+            logs::info("P+: end thread={} elapsed_ms={} analysis_pending={}", thread, now - sceneStarted, analyzePending);
             sceneEndedAt = now;
-        } else if (topic == "HookAnimationStart" || topic == "HookLeadInEnd") {
+        } else if (recovering || topic == "HookAnimationStart" || topic == "HookLeadInEnd") {
             auto* player = RE::PlayerCharacter::GetSingleton();
             auto* location = player ? player->GetCurrentLocation() : nullptr;
             sceneRegion = Excluded(location) ? std::nullopt : Resolve(location);
+            logs::info("P+: accepted {} thread={} recovered={} region_resolved={}", topic, thread, recovering, sceneRegion.has_value());
             sceneStarted = now;
             sceneEndedAt.reset();
             consumedStage.clear();
@@ -694,6 +724,7 @@ struct Gameplay::Impl {
         input.loverKissAndTellChance = static_cast<int>(Setting("SexFameChanceByLover", 25));
         const auto result = supplied ? AnimationClassifier{}.ClassifySubAnalyze(input, (*supplied)[3].boolValue, (*supplied)[5].boolValue, (*supplied)[6].boolValue) : AnimationClassifier{}.Classify(input, random);
         if (!result.IsReady() || result.kind == AnimationResultKind::Deferred) return false;
+        logs::info("P+: analysis completed categories={} destination={} npc_scan={}", result.categories.size(), destination.has_value(), result.triggerNpcScan);
         if (result.triggerNpcScan) Scan();
         if (destination) for (const auto category : result.categories) {
             GainFameInputs gain; gain.foreplay = Fact::Known(result.foreplay);
@@ -706,7 +737,7 @@ struct Gameplay::Impl {
 };
 
 Gameplay::Gameplay(api::PublicApi& api, const RegionSnapshot& regions, std::map<StableFormKey, RegionId> owners)
-    : impl_(std::make_unique<Impl>(api, regions, std::move(owners))) {}
+    : impl_(std::make_shared<Impl>(api, regions, std::move(owners))) {}
 Gameplay::~Gameplay() = default;
 
 void Gameplay::OnCustomLocationRemoved(const StableRegionKey& key) {
@@ -730,7 +761,7 @@ std::optional<RegionId> Gameplay::ResolveForm(const StableFormKey& key) const {
 bool Gameplay::Invoke(const std::string& fullName, const std::vector<Value>& args, Value& out) {
     auto& x = *impl_;
     if (!x.api.BusinessOpen()) return false;
-    if (x.epoch != x.api.CurrentEpoch()) { x.epoch = x.api.CurrentEpoch(); x.Restore(); }
+    if (const auto epoch = x.api.CurrentEpoch(); x.epoch != epoch) { x.epoch = epoch; x.Restore(); }
     x.settings = x.api.Executor().Settings();
     const auto separator = fullName.rfind('.');
     const auto name = separator == std::string::npos ? fullName : fullName.substr(separator + 1);
@@ -761,12 +792,15 @@ bool Gameplay::Invoke(const std::string& fullName, const std::vector<Value>& arg
     }
     if (name == "RunUninstall") {
         x.stopped = true; x.external.Cancel(); x.scene.Cancel();
+        ++x.cumGeneration;
+        x.cumPending = false;
+        x.cumCounts.reset();
         const auto integration = Object("SLSF_Reloaded_ModIntegration");
-        for (const auto* name : {"FHU", "PW_Tracker", "LegacyConfig"})
-            if (auto* property = integration ? integration->GetProperty(name) : nullptr) property->SetNone();
+        for (const auto* field : {"FHU", "PW_Tracker", "LegacyConfig"})
+            if (auto* property = integration ? integration->GetProperty(field) : nullptr) property->SetNone();
         const auto uninstall = Object("SLSF_Reloaded_Uninstall");
-        for (const auto* name : {"MainQuest", "ManagerQuest", "ConfigQuest"}) {
-            const auto* property = Property(uninstall, name);
+        for (const auto* field : {"MainQuest", "ManagerQuest", "ConfigQuest"}) {
+            const auto* property = Property(uninstall, field);
             if (auto* quest = property ? property->Unpack<RE::TESQuest*>() : nullptr) quest->Stop();
         }
         Global("SLSF_Reloaded_PlayerScript", "SLSF_AllowComment", 0);
@@ -948,7 +982,7 @@ bool Gameplay::Invoke(const std::string& fullName, const std::vector<Value>& arg
             Global("SLSF_Reloaded_VisibilityManager", countNames[i], counts[i].value);
             Global("SLSF_Reloaded_VisibilityManager", visibilityNames[i], counts[i].value > 0 ? 1 : 0); total += counts[i].value;
         }
-        Global("SLSF_Reloaded_VisibilityManager", "TotalCumCountGlobal", total);
+        Global("SLSF_Reloaded_VisibilityManager", "TotalCumCountGlobal", static_cast<double>(total));
         return true;
     }
     return false;
@@ -1011,7 +1045,7 @@ void Gameplay::Tick() {
         if (!x.graceSampleRequested) {
             x.graceSampleRequested = true;
             x.scene.MarkDirty();
-            x.scene.RequestScene(x.epoch, Milliseconds());
+            x.scene.RequestScene(x.epoch, Milliseconds(), Impl::ReportSceneCapture);
         }
         x.Analyze();
     }

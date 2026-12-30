@@ -4,6 +4,7 @@ Function Refresh(String Source) Global Native
 Function ObserveNpc(Actor Target) Global Native
 Function Equipped(Form Item) Global Native
 Function SceneEvent(String Topic, Int ThreadID, String ObservedStart) Global Native
+Function SceneListenerReady() Global Native
 Bool Function OutputCurrent(String Token) Global Native
 Bool Function ReplyCurrent(String Token) Global Native
 

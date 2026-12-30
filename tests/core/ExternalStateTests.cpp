@@ -622,6 +622,105 @@ TEST_CASE("P+ reused slot discards the old capture and ignores identified old ho
     REQUIRE(port.Count() == 2);
 }
 
+TEST_CASE("P+ verified StageStart recovers a missed Start without reviving an ended scene", "[pplus-timing]") {
+    TestPort port;
+    EpochBox box;
+    PapyrusCalls calls(port, Probe(box), {});
+    slsf::integrations::SexLabPPlus adapter(calls);
+    REQUIRE_FALSE(adapter.OnSceneNotification("HookStageStart", "12", box.current, 0));
+    REQUIRE_FALSE(adapter.OnSceneNotification("HookStageChange", "12", box.current, 0, {}, 100));
+    REQUIRE(adapter.OnSceneNotification("HookStageStart", "12", box.current, 1, {}, 100));
+    REQUIRE(adapter.Active());
+    REQUIRE_FALSE(adapter.OnSceneNotification("HookAnimationStart", "12", box.current, 2, {}, 100));
+    adapter.OnSceneNotification("HookAnimationEnd", "12", box.current, 3, {}, 100);
+    REQUIRE_FALSE(adapter.OnSceneNotification("HookStageStart", "12", box.current, 4, {}, 100));
+    REQUIRE_FALSE(adapter.OnSceneNotification("HookStageStart", "13", box.current, 5, {}, 90));
+    REQUIRE_FALSE(adapter.Active());
+    REQUIRE(adapter.OnSceneNotification("HookStageStart", "13", box.current, 6, {}, 200));
+    REQUIRE(adapter.ThreadId() == 13);
+    REQUIRE(port.Count() == 2);
+}
+
+TEST_CASE("P+ invalid clock bits cannot block subsequent Start events", "[pplus-timing]") {
+    TestPort port;
+    EpochBox box;
+    PapyrusCalls calls(port, Probe(box), {});
+    slsf::integrations::SexLabPPlus adapter(calls);
+    const auto stamp = GENERATE(0x7f800000u, 0x7fc00000u, 0x80000000u, 0xbf800000u);
+    REQUIRE_FALSE(adapter.OnSceneNotification("HookAnimationStart", "12", box.current, 0, {}, stamp));
+    REQUIRE(adapter.OnSceneNotification("HookAnimationStart", "12", box.current, 1, {}, 100));
+    REQUIRE(port.Count() == 1);
+}
+
+TEST_CASE("P+ delayed Start cannot replace a newer player scene", "[pplus-timing]") {
+    TestPort port;
+    EpochBox box;
+    PapyrusCalls calls(port, Probe(box), {});
+    slsf::integrations::SexLabPPlus adapter(calls);
+    const auto slot = GENERATE("12", "13");
+    const auto current = adapter.OnSceneNotification("HookAnimationStart", "12", box.current, 1, {}, 200);
+    bool accepted = true;
+    REQUIRE_FALSE(adapter.OnSceneNotification("HookAnimationStart", slot, box.current, 2, {}, 100, &accepted));
+    REQUIRE_FALSE(accepted);
+    port.Complete(current, Status::Ready, {StringVm(PPlusWire() + "observedStart\t200\n")});
+    REQUIRE(adapter.Snapshot().observedStart == 200);
+    adapter.Reset();
+    REQUIRE(adapter.OnSceneNotification("HookAnimationStart", slot, box.current, 3, {}, 100));
+}
+
+TEST_CASE("P+ retry cannot send an old scene through the new session", "[pplus-timing]") {
+    using namespace slsf::integrations;
+    TestPort port;
+    EpochBox box;
+    std::vector<ExternalGate> outcomes;
+    PapyrusCalls calls(port, Probe(box), {});
+    SexLabPPlus adapter(calls);
+    const auto id = adapter.OnSceneNotification("HookAnimationStart", "12", box.current, 0,
+        [&](const auto&, ExternalGate gate) { outcomes.push_back(gate); }, 100);
+    port.Complete(id, Status::NotReady);
+    ++box.current.session;
+    adapter.Advance(10000);
+    REQUIRE(port.Count() == 1);
+    REQUIRE(outcomes == std::vector{ExternalGate::Stale});
+    REQUIRE_FALSE(adapter.Active());
+    REQUIRE(calls.InFlight() == 0);
+}
+
+TEST_CASE("P+ a new epoch retires the old retry waiter before a fresh request", "[pplus-timing]") {
+    using namespace slsf::integrations;
+    TestPort port;
+    EpochBox box;
+    std::vector<ExternalGate> outcomes;
+    PapyrusCalls calls(port, Probe(box), {});
+    SexLabPPlus adapter(calls);
+    const auto id = adapter.OnSceneNotification("HookAnimationStart", "12", box.current, 0,
+        [&](const auto&, ExternalGate gate) { outcomes.push_back(gate); }, 100);
+    port.Complete(id, Status::NotReady);
+    ++box.current.session;
+    REQUIRE(adapter.RequestScene(box.current, 1));
+    REQUIRE(outcomes == std::vector{ExternalGate::Stale});
+    adapter.Reset();
+    REQUIRE(outcomes.size() == 1);
+}
+
+TEST_CASE("P+ End completes a waiter between retries exactly once", "[pplus-timing]") {
+    using namespace slsf::integrations;
+    TestPort port;
+    EpochBox box;
+    std::vector<ExternalGate> outcomes;
+    PapyrusCalls calls(port, Probe(box), {});
+    SexLabPPlus adapter(calls);
+    const auto id = adapter.OnSceneNotification("HookAnimationStart", "12", box.current, 0,
+        [&](const auto&, ExternalGate gate) { outcomes.push_back(gate); }, 100);
+    port.Complete(id, Status::NotReady);
+    REQUIRE(outcomes.empty());
+    adapter.OnSceneNotification("HookAnimationEnd", "12", box.current, 1, {}, 100);
+    REQUIRE(outcomes == std::vector{ExternalGate::Closed});
+    adapter.Advance(10000);
+    adapter.Reset();
+    REQUIRE(outcomes.size() == 1);
+}
+
 TEST_CASE("P+ notification admission is independent of VM submission", "[pplus-timing]") {
     class RejectingPort final : public IVmPort {
     public:
